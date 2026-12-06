@@ -7,8 +7,6 @@ requests だけを使って以下を行う:
   3. 「すでにログイン済み / 強制ログアウト」画面が出た場合は、その画面の
      フォームを解析して強制ログアウトを実行し、自動で再ログインする
   4. ログイン後のトップページ HTML を取得して情報を抽出する
-
-標準ライブラリ以外の依存は requests のみ。
 """
 
 from __future__ import annotations
@@ -21,6 +19,7 @@ from pathlib import Path
 from urllib.parse import urljoin
 
 import requests
+from dotenv import load_dotenv
 
 # ---- エンドポイント ---------------------------------------------------------
 BASE = "https://www0.e-kakushin.com"
@@ -119,7 +118,11 @@ class _FormParser(HTMLParser):
             self._button_text.append(data)
 
     def handle_endtag(self, tag: str) -> None:
-        if tag == "button" and self._cur is not None and self._pending_button is not None:
+        if (
+            tag == "button"
+            and self._cur is not None
+            and self._pending_button is not None
+        ):
             name, value = self._pending_button
             label = "".join(self._button_text).strip()
             self._cur.submit_buttons.append((name, value, label or value))
@@ -138,21 +141,6 @@ def parse_forms(html: str) -> list[_Form]:
 # ---------------------------------------------------------------------------
 # 抽出ユーティリティ
 # ---------------------------------------------------------------------------
-def load_env(path: str | os.PathLike[str] = ".env") -> dict[str, str]:
-    """単純な .env パーサ (python-dotenv を使わない)."""
-    env: dict[str, str] = {}
-    p = Path(path)
-    if not p.exists():
-        return env
-    for raw in p.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        env[key.strip()] = value.strip().strip('"').strip("'")
-    return env
-
-
 def extract_token(html: str) -> str | None:
     """ログインフォームの Struts CSRF トークンを取り出す."""
     m = re.search(
@@ -299,9 +287,7 @@ def login(session: requests.Session, env: dict[str, str]) -> requests.Response:
     してから再ログインする。
     """
     missing = [
-        name
-        for name in ("E_COMPANY_ID", "E_LOGIN", "E_PASS")
-        if not env.get(name)
+        name for name in ("E_COMPANY_ID", "E_LOGIN", "E_PASS") if not env.get(name)
     ]
     if missing:
         raise SystemExit(f".env に必要な値がありません: {', '.join(missing)}")
@@ -416,9 +402,7 @@ def open_service(
     fields = _extract_forward_form_fields(landing_resp.text)
     fields["contractCode"] = contract_code
 
-    action = (
-        f"{SUBSYSTEM_LOGIN_PATH}?srvcCd={srvc_cd}&contractCode={contract_code}"
-    )
+    action = f"{SUBSYSTEM_LOGIN_PATH}?srvcCd={srvc_cd}&contractCode={contract_code}"
     action_url = urljoin(landing_resp.url, action)
     headers = {
         "Referer": landing_resp.url,
@@ -677,9 +661,8 @@ def extract_target_user_rows(detail_bytes: bytes) -> list[list[str]]:
                 return []
             # ヘッダ補正: 文字化けが残っていて列数が一致するなら正規名に置換
             header = rows[0]
-            if (
-                len(header) == len(TARGET_LIST_CANONICAL_HEADER)
-                and any(_looks_mojibake(c) for c in header)
+            if len(header) == len(TARGET_LIST_CANONICAL_HEADER) and any(
+                _looks_mojibake(c) for c in header
             ):
                 rows[0] = list(TARGET_LIST_CANONICAL_HEADER)
             return rows
@@ -700,10 +683,13 @@ def write_csv(rows: list[list[str]], path: str | os.PathLike[str]) -> None:
 
 def main() -> None:
     env_path = os.environ.get("ENV_FILE", ".env")
-    env = load_env(env_path)
+    load_dotenv(env_path)
+    env = {k: os.environ[k] for k in ("E_COMPANY_ID", "E_LOGIN", "E_PASS") if k in os.environ}
 
     # 取得対象 (必要に応じて環境変数で上書き可能)
     drill_name = os.environ.get("DRILL_NAME", "【訓練】東日本エリア上期2回目")
+
+    print(drill_name)
 
     session = requests.Session()
     session.headers.update({"User-Agent": USER_AGENT})
@@ -741,8 +727,10 @@ def main() -> None:
         print(f"[NG] 訓練『{drill_name}』が一覧に見つかりませんでした。")
         sys.exit(1)
     select_index, saigai_cd = found
-    print(f"[6] 対象の訓練を発見: {drill_name} "
-          f"(selectIndex={select_index}, saigaiCd={saigai_cd})")
+    print(
+        f"[6] 対象の訓練を発見: {drill_name} "
+        f"(selectIndex={select_index}, saigaiCd={saigai_cd})"
+    )
 
     # 安否状況集計を開く
     summary = open_safety_summary(session, lst, select_index)
@@ -769,4 +757,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
