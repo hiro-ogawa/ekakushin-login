@@ -108,10 +108,13 @@ class _FormParser(HTMLParser):
             self._pending_button = (a.get("name", ""), a.get("value", ""))
             self._button_text = []
         elif tag == "select":
-            # 既定の選択肢が無い場合は空で登録
             name = a.get("name", "")
             if name:
                 self._cur.fields.setdefault(name, "")
+                self._cur_select = name
+        elif tag == "option" and self._cur is not None:
+            if "selected" in a and hasattr(self, "_cur_select") and self._cur_select:
+                self._cur.fields[self._cur_select] = a.get("value", "")
 
     def handle_data(self, data: str) -> None:
         if self._pending_button is not None:
@@ -130,6 +133,7 @@ class _FormParser(HTMLParser):
             self._button_text = []
         elif tag == "form":
             self._cur = None
+            self._cur_select = ""
 
 
 def parse_forms(html: str) -> list[_Form]:
@@ -494,9 +498,8 @@ def enter_mgr_disaster_list(
     return lst
 
 
-def find_disaster_index(list_html: str, name: str) -> tuple[str, str] | None:
-    """災害一覧 HTML から名称にマッチする行の (selectIndex, saigaiCd) を返す."""
-    # saigaiList[N].saigaiNm と saigaiCd の対応を作る
+def _parse_disaster_page(list_html: str) -> tuple[dict[int, str], dict[int, str]]:
+    """災害一覧ページから (index→名称, index→saigaiCd) を返す."""
     nm = {
         int(m.group(1)): m.group(2)
         for m in re.finditer(
@@ -509,6 +512,60 @@ def find_disaster_index(list_html: str, name: str) -> tuple[str, str] | None:
             r'name="saigaiList\[(\d+)\]\.saigaiCd" value="([^"]*)"', list_html
         )
     }
+    return nm, cd
+
+
+def _disaster_total_pages(list_html: str) -> int:
+    """saigaiListPageBean.pageCombo から総ページ数を返す."""
+    pages = re.findall(
+        r'name="saigaiListPageBean\.pageCombo\[\d+\]\.value" value="(\d+)"', list_html
+    )
+    return max((int(p) for p in pages), default=1)
+
+
+def _paging_fields(form_fields: dict[str, str], page: int) -> dict[str, str]:
+    """ページング時に必要な最小限のフィールドだけ返す."""
+    return {
+        "org.apache.struts.taglib.html.TOKEN": form_fields.get("org.apache.struts.taglib.html.TOKEN", ""),
+        "menuKbn": form_fields.get("menuKbn", "01"),
+        "subMenuKbn": form_fields.get("subMenuKbn", "01"),
+        "actionEvent": "paging",
+        "saigaiListPageIndex": str(page),
+        "saigaiListMaxPageSize": form_fields.get("saigaiListMaxPageSize", "10"),
+        "ecCd": form_fields.get("ecCd", ""),
+    }
+
+
+def find_disaster_index_paged(
+    session: requests.Session,
+    first_resp: requests.Response,
+    name: str,
+) -> tuple[str, str, requests.Response] | None:
+    """ページングを辿りながら名称にマッチする災害の (selectIndex, saigaiCd, page_resp) を返す."""
+    resp = first_resp
+    page = 1
+    total = _disaster_total_pages(resp.text)
+    while True:
+        nm, cd = _parse_disaster_page(resp.text)
+        for idx, title in nm.items():
+            if name in title:
+                return str(idx), cd.get(idx, ""), resp
+        if page >= total:
+            return None
+        page += 1
+        form = parse_forms(resp.text)[0]
+        resp = _anpi_post(
+            session,
+            "/eanpi/disaster/MgrSearchCalamity.do",
+            _paging_fields(form.fields, page),
+            resp.url,
+        )
+        print(f"     災害一覧 ページ {page}/{total} を取得")
+
+
+def find_disaster_index(list_html: str, name: str) -> tuple[str, str] | None:
+    """災害一覧 HTML から名称にマッチする行の (selectIndex, saigaiCd) を返す (単ページ用)."""
+    nm, cd = _parse_disaster_page(list_html)
     for idx, title in nm.items():
         if name in title:
             return str(idx), cd.get(idx, "")
@@ -719,14 +776,32 @@ def main() -> None:
 
     # 災害・訓練一覧 (管理者)
     lst = enter_mgr_disaster_list(session, svc, env["E_LOGIN"])
-    print(f"[5] 災害・訓練一覧を取得 ({len(lst.text)} 文字)")
+    nm, _ = _parse_disaster_page(lst.text)
+    total = _disaster_total_pages(lst.text)
+    print(f"[5] 災害・訓練一覧を取得 (総{total}ページ, 1ページ目{len(nm)}件)")
+    for idx, title in sorted(nm.items()):
+        print(f"     [{idx}] {title}")
+    # 2ページ目以降も全件表示
+    resp = lst
+    for page in range(2, total + 1):
+        form = parse_forms(resp.text)[0]
+        resp = _anpi_post(
+            session,
+            "/eanpi/disaster/MgrSearchCalamity.do",
+            _paging_fields(form.fields, page),
+            resp.url,
+        )
+        nm2, _ = _parse_disaster_page(resp.text)
+        print(f"     --- ページ {page} ---")
+        for idx, title in sorted(nm2.items()):
+            print(f"     [{idx}] {title}")
 
-    # 目的の訓練を検索
-    found = find_disaster_index(lst.text, drill_name)
+    # 目的の訓練を検索 (ページングを辿る)
+    found = find_disaster_index_paged(session, lst, drill_name)
     if found is None:
         print(f"[NG] 訓練『{drill_name}』が一覧に見つかりませんでした。")
         sys.exit(1)
-    select_index, saigai_cd = found
+    select_index, saigai_cd, lst = found
     print(
         f"[6] 対象の訓練を発見: {drill_name} "
         f"(selectIndex={select_index}, saigaiCd={saigai_cd})"
