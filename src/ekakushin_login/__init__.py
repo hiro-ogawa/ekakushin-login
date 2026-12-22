@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import os
 import re
-import sys
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urljoin
@@ -325,9 +324,13 @@ def login(session: requests.Session, env: dict[str, str]) -> requests.Response:
 
 
 def is_logged_in(resp: requests.Response) -> bool:
-    """ログイン成功判定: ログインフォーム / 強制ログアウト画面でなければ成功."""
+    """ログイン成功判定: ログインフォーム / 強制ログアウト画面 / ログイン失敗画面でなければ成功."""
     html = resp.text
-    return not is_login_form_page(html) and not is_force_logout_page(html)
+    return (
+        not is_login_form_page(html)
+        and not is_force_logout_page(html)
+        and "ログインに失敗" not in html
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -498,8 +501,8 @@ def enter_mgr_disaster_list(
     return lst
 
 
-def _parse_disaster_page(list_html: str) -> tuple[dict[int, str], dict[int, str]]:
-    """災害一覧ページから (index→名称, index→saigaiCd) を返す."""
+def _parse_disaster_page(list_html: str) -> tuple[dict[int, str], dict[int, str], dict[int, str]]:
+    """災害一覧ページから (index→名称, index→saigaiCd, index→発生日時) を返す."""
     nm = {
         int(m.group(1)): m.group(2)
         for m in re.finditer(
@@ -512,7 +515,13 @@ def _parse_disaster_page(list_html: str) -> tuple[dict[int, str], dict[int, str]
             r'name="saigaiList\[(\d+)\]\.saigaiCd" value="([^"]*)"', list_html
         )
     }
-    return nm, cd
+    dt = {
+        int(m.group(1)): m.group(2)
+        for m in re.finditer(
+            r'name="saigaiList\[(\d+)\]\.hssiYmdHms" value="([^"]*)"', list_html
+        )
+    }
+    return nm, cd, dt
 
 
 def _disaster_total_pages(list_html: str) -> int:
@@ -546,7 +555,7 @@ def find_disaster_index_paged(
     page = 1
     total = _disaster_total_pages(resp.text)
     while True:
-        nm, cd = _parse_disaster_page(resp.text)
+        nm, cd, _ = _parse_disaster_page(resp.text)
         for idx, title in nm.items():
             if name in title:
                 return str(idx), cd.get(idx, ""), resp
@@ -565,7 +574,7 @@ def find_disaster_index_paged(
 
 def find_disaster_index(list_html: str, name: str) -> tuple[str, str] | None:
     """災害一覧 HTML から名称にマッチする行の (selectIndex, saigaiCd) を返す (単ページ用)."""
-    nm, cd = _parse_disaster_page(list_html)
+    nm, cd, _ = _parse_disaster_page(list_html)
     for idx, title in nm.items():
         if name in title:
             return str(idx), cd.get(idx, "")
@@ -738,52 +747,21 @@ def write_csv(rows: list[list[str]], path: str | os.PathLike[str]) -> None:
         writer.writerows(rows)
 
 
-def main() -> None:
-    env_path = os.environ.get("ENV_FILE", ".env")
-    load_dotenv(env_path)
-    env = {k: os.environ[k] for k in ("E_COMPANY_ID", "E_LOGIN", "E_PASS") if k in os.environ}
-
-    # 取得対象 (必要に応じて環境変数で上書き可能)
-    drill_name = os.environ.get("DRILL_NAME", "【訓練】東日本エリア上期2回目")
-
-    print(drill_name)
-
-    session = requests.Session()
-    session.headers.update({"User-Agent": USER_AGENT})
-
-    resp = login(session, env)
-    print(f"[3] ページタイトル: {extract_title(resp.text)}")
-    if not is_logged_in(resp):
-        print("[NG] ログインに失敗しました。")
-        err = extract_error(resp.text)
-        if err:
-            print(f"     サーバメッセージ: {err}")
-        Path("login_failed_page.html").write_text(resp.text, encoding="utf-8")
-        sys.exit(1)
-    print("[OK] ログインに成功しました。")
-
-    # 安否確認サービスを開く
-    services = extract_services(resp.text)
-    target = next(
-        (s for s in services if "安否確認" in s["name"] or "安心確認" in s["name"]),
-        None,
-    ) or next((s for s in services if s["srvcCd"] == "S20"), None)
-    if target is None:
-        print("[NG] 安否確認サービスが見つかりませんでした。")
-        sys.exit(1)
-    svc = open_service(session, resp, target["srvcCd"], target["contractCode"])
-    print(f"[4] サービスを開きました: {extract_title(svc.text)} ({svc.url})")
-
-    # 災害・訓練一覧 (管理者)
-    lst = enter_mgr_disaster_list(session, svc, env["E_LOGIN"])
-    nm, _ = _parse_disaster_page(lst.text)
-    total = _disaster_total_pages(lst.text)
-    print(f"[5] 災害・訓練一覧を取得 (総{total}ページ, 1ページ目{len(nm)}件)")
-    for idx, title in sorted(nm.items()):
-        print(f"     [{idx}] {title}")
-    # 2ページ目以降も全件表示
+def list_disasters(
+    session: requests.Session, lst: requests.Response
+) -> list[dict[str, str]]:
+    """災害・訓練一覧を全ページ取得して [{name, saigaiCd}] で返す."""
+    results: list[dict[str, str]] = []
     resp = lst
-    for page in range(2, total + 1):
+    page = 1
+    total = _disaster_total_pages(resp.text)
+    while True:
+        nm, cd, dt = _parse_disaster_page(resp.text)
+        for idx in sorted(nm):
+            results.append({"name": nm[idx], "saigaiCd": cd.get(idx, ""), "hssiYmdHms": dt.get(idx, "")})
+        if page >= total:
+            break
+        page += 1
         form = parse_forms(resp.text)[0]
         resp = _anpi_post(
             session,
@@ -791,43 +769,127 @@ def main() -> None:
             _paging_fields(form.fields, page),
             resp.url,
         )
-        nm2, _ = _parse_disaster_page(resp.text)
-        print(f"     --- ページ {page} ---")
-        for idx, title in sorted(nm2.items()):
-            print(f"     [{idx}] {title}")
+    return results
 
-    # 目的の訓練を検索 (ページングを辿る)
+
+def _login_and_open_service(
+    account_id: str, password: str, env: dict[str, str]
+) -> tuple[requests.Session, requests.Response] | None:
+    """ログインして安否確認サービスを開き (session, lst) を返す. 失敗時は None."""
+    env = {**env, "E_LOGIN": account_id, "E_PASS": password}
+    session = requests.Session()
+    session.headers.update({"User-Agent": USER_AGENT})
+
+    resp = login(session, env)
+    if not is_logged_in(resp):
+        print(f"[NG] ログイン失敗: {account_id}")
+        return None
+
+    services = extract_services(resp.text)
+    if not services:
+        from pathlib import Path
+        Path(f"login_top_{account_id}.html").write_text(resp.text, encoding="utf-8")
+        print(f"  -> login_top_{account_id}.html に保存しました")
+    print(f"  利用可能サービス: {[s['name'] + '(' + s['srvcCd'] + ')' for s in services]}")
+    target = next(
+        (s for s in services if "安否確認" in s["name"] or "安心確認" in s["name"]),
+        None,
+    ) or next((s for s in services if s["srvcCd"] == "S20"), None)
+    if target is None:
+        print(f"[NG] 安否確認サービスが見つかりません: {account_id}")
+        return None
+
+    svc = open_service(session, resp, target["srvcCd"], target["contractCode"])
+    lst = enter_mgr_disaster_list(session, svc, account_id)
+    return session, lst
+
+
+def _run_account(account_id: str, password: str, env: dict[str, str], drill_name: str) -> tuple[list[list[str]], str, str] | None:
+    print(f"\n=== アカウント: {account_id} ===")
+    result = _login_and_open_service(account_id, password, env)
+    if result is None:
+        return None
+    session, lst = result
+
     found = find_disaster_index_paged(session, lst, drill_name)
     if found is None:
         print(f"[NG] 訓練『{drill_name}』が一覧に見つかりませんでした。")
-        sys.exit(1)
+        return None
     select_index, saigai_cd, lst = found
-    print(
-        f"[6] 対象の訓練を発見: {drill_name} "
-        f"(selectIndex={select_index}, saigaiCd={saigai_cd})"
-    )
+    print(f"[6] 対象の訓練を発見: {drill_name} (selectIndex={select_index}, saigaiCd={saigai_cd})")
 
-    # 安否状況集計を開く
     summary = open_safety_summary(session, lst, select_index)
     print(f"[7] 安否状況集計を開きました ({extract_title(summary.text)})")
 
-    # 対象者数リンク → 対象者一覧
     detail = open_target_user_list(session, summary)
     rows = extract_target_user_rows(detail.content)
     if not rows:
         print("[NG] 対象者一覧の表を抽出できませんでした。")
-        Path("detail_list.html").write_text(detail.text, encoding="utf-8")
-        sys.exit(1)
+        return None
     header, *data = rows
     print(f"[8] 対象者一覧を取得: {len(data)} 名")
+    return rows, saigai_cd, drill_name
 
-    # CSV 出力
-    csv_path = Path(f"安否状況_対象者リスト_{saigai_cd or 'list'}.csv")
-    write_csv(rows, csv_path)
-    print(f"[9] CSV を保存しました: {csv_path} (ヘッダ + {len(data)} 行)")
-    # 画面確認用に数件表示
-    for r in data[:5]:
-        print("      ", " | ".join(r[:4]))
+
+def _list_account(account_id: str, password: str, env: dict[str, str]) -> None:
+    print(f"\n=== アカウント: {account_id} ===")
+    result = _login_and_open_service(account_id, password, env)
+    if result is None:
+        return
+    session, lst = result
+
+    disasters = list_disasters(session, lst)
+    for d in disasters:
+        print(f"  {d['hssiYmdHms']}  {d['saigaiCd']}  {d['name']}")
+
+
+def main() -> None:
+    import json
+    import sys
+
+    env_path = os.environ.get("ENV_FILE", ".env")
+    load_dotenv(env_path)
+    env = {k: os.environ[k] for k in ("E_COMPANY_ID",) if k in os.environ}
+
+    accounts_path = Path(os.environ.get("ACCOUNTS_FILE", "accounts.json"))
+    accounts = json.loads(accounts_path.read_text(encoding="utf-8"))
+
+    subcommand = sys.argv[1] if len(sys.argv) > 1 else "run"
+
+    if subcommand == "list":
+        for account in accounts:
+            _list_account(account["id"], account["password"], env)
+    else:
+        from datetime import datetime
+        drill_name = os.environ.get("DRILL_NAME", "【訓練】東日本エリア上期2回目")
+        print(drill_name)
+
+        all_data: list[list[str]] = []
+        header: list[str] = []
+        seen_user_ids: set[str] = set()
+        saigai_cd = ""
+
+        for account in accounts:
+            result = _run_account(account["id"], account["password"], env, drill_name)
+            if result is None:
+                continue
+            rows, saigai_cd, _ = result
+            if not header:
+                # No列(index=0)を除いたヘッダ
+                header = rows[0][1:]
+            for row in rows[1:]:
+                user_id = row[2]  # ユーザーIDはNoありのindex=2、Noなしのindex=1
+                if user_id in seen_user_ids:
+                    continue
+                seen_user_ids.add(user_id)
+                all_data.append(row[1:])  # No列を除く
+
+        if all_data:
+            all_data.sort(key=lambda r: r[1])  # ユーザーID(No除外後のindex=1)でソート
+            now = datetime.now().strftime("%y%m%d_%H%M")
+            csv_path = Path(f"{now}_{saigai_cd}_{drill_name}.csv")
+            write_csv([header] + all_data, csv_path)
+            print(f"[OK] まとめCSVを保存しました: {csv_path} (ヘッダ + {len(all_data)} 行)")
 
 
 if __name__ == "__main__":
