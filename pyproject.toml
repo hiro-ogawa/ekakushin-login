@@ -8,8 +8,11 @@ authors = [
 ]
 requires-python = ">=3.12"
 dependencies = [
+    "fastapi>=0.168.4",
+    "gspread>=6.2.1",
     "python-dotenv>=1.0",
     "requests>=2.34.2",
+    "uvicorn>=0.58.0",
 ]
 
 [project.scripts]
